@@ -1,9 +1,11 @@
 # 第 6 步：周滚动仿真 —— 预测驱动的 MRP vs 完美信息基准
 # 闭环：每周一用 pooled 重算未来 7 周预测 → 成品层净需求（含在制）→ BOM 展开物料毛需求
 #       → 物料净需求（含在途）→ 下达本周该下的单（提前期倒推）→ 执行：到货、齐套领料、发货、记缺货
-# 策略：P3 零安全库存（逐批补货） / P4 动态安全库存（成品层 SS = z × 近 52 周 1 周预测误差 σ；
-#       物料层 SS = z × "L 周前计划毛需求 vs 实际需求" 的滚动误差 σ）
-# 产出：fact_sim_ledger（policy × 96 物料 × 52 周）、fact_sim_kpi（policy × 指标）、sim_report.txt
+# 策略：P3 零安全库存（逐批补货）
+#       P4 动态安全库存：只防需求波动，SS = z × σ_d（成品层取 1 周预测误差；物料层取 L 周前计划 vs 实际）
+#       P5 动态安全库存 + 交期波动：经典公式 σ²_LT = μ_L·σ_d² + μ_d²·σ_L²，在 P4 基础上加 μ_d²·σ_L² 项
+# 情景：BASE（基准）/ LEAD_VAR（提前期波动：天数 ~ 截断正态 σ=2，最多延后 7 天）/ DEMAND_SURGE（下半年需求 +20%）
+# 产出：fact_sim_ledger（情景 × 策略 × 96 物料 × 52 周）、fact_sim_kpi（情景 × 策略 × 指标）、sim_report.txt
 from collections import deque
 from pathlib import Path
 import os
@@ -27,7 +29,13 @@ CSL_Z = 1.645         # P4 目标周期服务水平 95% 对应的 z
 HOLD_RATE = 0.20      # 年持有费率（方案 3.6）
 SS_WIN = 52           # 动态安全库存的误差窗口（周）
 WARMUP = 5            # 最大物料提前期；KPI 稳态口径剔除前 WARMUP 周（与基准口径一致）
-POLICIES = ["P3", "P4"]
+SEED = cfg["seed"]    # 提前期波动的随机种子：所有策略共用，保证配对比较
+POLICIES = ["P3", "P4", "P5"]
+SCENARIOS = {                                   # surge_from: 从第几周（0 起）开始需求乘以 surge
+    "BASE":         dict(surge_from=None, surge=1.0, lead_sd=0.0),
+    "LEAD_VAR":     dict(surge_from=None, surge=1.0, lead_sd=2.0),   # 提前期天数 N(标准值, 2)，截断 [2 天, +7 天]
+    "DEMAND_SURGE": dict(surge_from=26,   surge=1.2, lead_sd=0.0),   # 下半年需求整体 +20%
+}
 
 # ---------- 1. 主数据与需求矩阵 ----------
 mat = pd.read_sql(text("""SELECT material_code, item_type, lead_time_days, moq, unit_cost
@@ -70,11 +78,11 @@ idx = np.where(np.isnan(idx), np.nanmean(idx), idx)
 idx = np.array([(idx[k-1] + idx[k] + idx[(k+1) % 53]) / 3 for k in range(53)])
 idx = idx / idx.mean()
 
-def pooled_beta(p):
-    """第 p 周做原点：去季节后在最近 H_REG 周上做线性回归，返回斜率截距 (2 × 500)"""
+def pooled_beta(p, YY=y):
+    """第 p 周做原点：去季节后在最近 H_REG 周上做线性回归（只用 YY 中 p 之前的数据），返回 (2 × 500)"""
     k = min(H_REG, p)
     wk = np.array([wof_abs(i) for i in range(p - k, p)])
-    ys = y[p - k:p] / idx[wk][:, None]
+    ys = YY[p - k:p] / idx[wk][:, None]
     A = np.column_stack([np.ones(k), np.arange(p - k, p)])
     b, *_ = np.linalg.lstsq(A, ys, rcond=None)
     return b
@@ -83,16 +91,25 @@ def pooled_fc(p, h):
     b = pooled_beta(p)
     return np.clip((b[0] + b[1] * (p + h)) * idx[wof_abs(p + h)], 0, None)
 
-Fg = np.zeros((n_w, H_FC, len(fgs)))                # 成品层预测：周 × 视界 × 成品
-for t in range(n_w):
-    b = pooled_beta(p0 + t)
-    for h in range(H_FC):
-        Fg[t, h] = np.clip((b[0] + b[1] * (p0 + t + h)) * idx[wof_abs(p0 + t + h)], 0, None) @ M
 # 与第 4 步入库结果对账：第一周 h=0 的预测必须与 fact_forecast_weekly 的 pooled 完全一致
 chk = pd.read_sql(text("""SELECT store_id, item_id, yhat FROM fact_forecast_weekly
     WHERE week_id = :w AND method = 'pooled'"""), eng, params=dict(w=TEST_START))
 chk = chk.sort_values(["store_id", "item_id"]).yhat.values
 say(f"[2] 预测对账（{TEST_START} 与第 4 步 pooled 一致）: {np.allclose(chk, pooled_fc(p0, 0))}")
+
+def build_scenario(name):
+    """按情景生成需求矩阵与逐周滚动预测。预测只用截至上周的"情景内实际值"，所以历史随情景一起变化"""
+    s = SCENARIOS[name]
+    mult = (np.ones(n_w) if s["surge_from"] is None
+            else np.where(np.arange(n_w) >= s["surge_from"], s["surge"], 1.0))
+    D_s, y_hist, Fg_s = D * mult[:, None], y.copy(), np.zeros((n_w, H_FC, len(fgs)))
+    for t in range(n_w):
+        b = pooled_beta(p0 + t, y_hist)
+        for h in range(H_FC):
+            Fg_s[t, h] = np.clip((b[0] + b[1] * (p0 + t + h)) * idx[wof_abs(p0 + t + h)], 0, None) @ M
+        y_hist[p0 + t] = y[p0 + t] * mult[t]                 # 本周实际发生后才写进历史
+    return D_s, Fg_s
+SCEN = {n: build_scenario(n) for n in SCENARIOS}
 
 # 动态安全库存的初始误差窗口：训练期末 52 周、提前期 1 周的预测误差（h=1，与"本周下达、下周到货"对应）
 err0 = {c: deque(maxlen=SS_WIN) for c in fgs}
@@ -115,8 +132,15 @@ for w in range(p0 - 26, p0 - 6):
 MIN_WIN = 8          # 物料误差窗口至少积累这么多样本后才切换到经验 σ
 
 # ---------- 3. 周滚动仿真 ----------
-def simulate(policy):
-    fg_on = {c: D[0, i] for i, c in enumerate(fgs)}                 # 期初状态与第 5 步基准一致
+def simulate(policy, scen):
+    D_s, Fg_s = SCEN[scen]
+    cfg_s = SCENARIOS[scen]
+    rng = np.random.default_rng(SEED)                   # 两个策略同一种子 → 同一随机序列，配对比较
+    def actual_lead(L):                                 # 实际提前期（周）：计划员按名义 L 决策，实际到货可能延后
+        if cfg_s["lead_sd"] <= 0: return L
+        days = float(np.clip(rng.normal(L * 7, cfg_s["lead_sd"]), 2, L * 7 + 7))
+        return max(1, int(np.ceil(days / 7)))
+    fg_on = {c: D_s[0, i] for i, c in enumerate(fgs)}                 # 期初状态与第 5 步基准一致
     wip   = {c: {} for c in fgs}                                     # 在制：到货周 → 数量
     base = pd.read_sql(text("""SELECT material_code, init_onhand FROM fact_mrp_plan
         WHERE plan_type='PERFECT' AND item_type='RM' AND week_id = :w"""), eng,
@@ -132,11 +156,18 @@ def simulate(policy):
         # 3.1 到货：上周下达的在制完工、之前下的采购单到货
         for c in fgs: fg_on[c] += wip[c].pop(t, 0.0)
         for m in rms: mat_on[m] += in_tr[m].pop(t, 0.0)
-        fc = Fg[t]
+        lead_now = {c: actual_lead(lead_w[c]) for c in fgs}          # 本周下达的实际提前期（无条件抽样，保证两策略同序列）
+        lead_now.update({m: actual_lead(lead_w[m]) for m in rms})
+        fc = Fg_s[t]
         # 3.2 成品层净需求：库存位置 = 现有 + 在制 − 预测；h<1 的缺口无法行动，只能顺延
         por_fg = np.zeros((H_FC, len(fgs)))
         for i, c in enumerate(fgs):
-            ss = 0.0 if policy == "P3" else CSL_Z * float(np.std(err[c], ddof=1))
+            # P4：σ_d 为 1 周预测误差；P5：再加交期波动项 (μ_d·σ_L)²，σ_L 以周计（计划员按名义提前期决策）
+            if policy == "P3": ss = 0.0
+            else:
+                var_d = float(np.var(err[c], ddof=1))
+                ss = CSL_Z * (np.sqrt(var_d) if policy == "P4"
+                              else np.sqrt(var_d + (fc[1, i] * cfg_s["lead_sd"] / 7) ** 2))
             pos = fg_on[c]
             for h in range(H_FC):
                 pos += wip[c].get(t + h, 0.0) - fc[h, i]
@@ -151,9 +182,11 @@ def simulate(policy):
         order = np.zeros(len(rms))
         for j, m in enumerate(rms):
             L, pos = lead_w[m], mat_on[m]
-            if policy == "P4":
-                ss_m[m] = (CSL_Z * float(np.std(err_m[m], ddof=1)) if len(err_m[m]) >= MIN_WIN
-                           else CSL_Z * REL_ERR * max(gross[L, j], 1e-9))
+            if policy != "P3":
+                var_m = (float(np.var(err_m[m], ddof=1)) if len(err_m[m]) >= MIN_WIN
+                         else (REL_ERR * max(gross[L, j], 1e-9)) ** 2)
+                ss_m[m] = CSL_Z * (np.sqrt(var_m) if policy == "P4"
+                                   else np.sqrt(var_m + (gross[L, j] * cfg_s["lead_sd"] / 7) ** 2))
             for h in range(H_FC):
                 pos += in_tr[m].get(t + h, 0.0) - gross[h, j]
                 if pos < ss_m[m] and h >= L:
@@ -161,7 +194,8 @@ def simulate(policy):
                     if h == L: order[j] = q                           # 本周下单，t+L 到货
             planL[m][t + L] = gross[L, j]
             if order[j] > 0:
-                in_tr[m][t + L] = in_tr[m].get(t + L, 0.0) + order[j]
+                arr = t + lead_now[m]                                # 实际到货周（可能晚于 t+L）
+                in_tr[m][arr] = in_tr[m].get(arr, 0.0) + order[j]
         # 3.5 齐套领料：按最缺的物料比例裁剪本周下达量，裁掉的部分不补（缺货即失销）
         need = release_fg @ B
         for j, m in enumerate(rms):
@@ -172,33 +206,35 @@ def simulate(policy):
         short_mat = need - used
         for j, m in enumerate(rms): mat_on[m] -= used[j]
         for i, c in enumerate(fgs):
-            if released[i] > 0: wip[c][t + 1] = wip[c].get(t + 1, 0.0) + released[i]
+            if released[i] > 0:
+                arr = t + lead_now[c]
+                wip[c][arr] = wip[c].get(arr, 0.0) + released[i]
         # 3.6 发货：真实需求从成品库存扣减，不足记缺货（失销）
         stockout = np.zeros(len(fgs))
         for i, c in enumerate(fgs):
-            fg_on[c] -= D[t, i]
+            fg_on[c] -= D_s[t, i]
             if fg_on[c] < 0: stockout[i] = -fg_on[c]; fg_on[c] = 0.0
         # 3.7 动态 SS：上周一做的 h=1 预测 vs 本周实际，滚动更新误差窗口
         if policy == "P4" and t >= 1:
-            e = D[t] - Fg[t - 1, 1]
+            e = D_s[t] - Fg_s[t - 1, 1]
             for i, c in enumerate(fgs): err[c].append(e[i])
         # 3.8 流水
         for i, c in enumerate(fgs):
-            rows.append(dict(policy=policy, item_type="FG", material_code=c, week_id=weeks[p0 + t],
-                on_hand=fg_on[c], in_transit=sum(wip[c].values()), gross_req=D[t, i],
+            rows.append(dict(scenario=scen, policy=policy, item_type="FG", material_code=c, week_id=weeks[p0 + t],
+                on_hand=fg_on[c], in_transit=sum(wip[c].values()), gross_req=D_s[t, i],
                 plan_release=release_fg[i], release_qty=released[i], receipt=0.0, shortage=0.0,
                 stockout=stockout[i],
                 ss=0.0 if policy == "P3" else CSL_Z * float(np.std(err[c], ddof=1))))
         for j, m in enumerate(rms):
-            rows.append(dict(policy=policy, item_type="RM", material_code=m, week_id=weeks[p0 + t],
+            rows.append(dict(scenario=scen, policy=policy, item_type="RM", material_code=m, week_id=weeks[p0 + t],
                 on_hand=mat_on[m], in_transit=sum(in_tr[m].values()), gross_req=need[j],
                 plan_release=0.0, release_qty=order[j], receipt=0.0, shortage=short_mat[j],
                 stockout=0.0, ss=ss_m[m]))
     return pd.DataFrame(rows)
 
-led = pd.concat([simulate(p) for p in POLICIES], ignore_index=True)
+led = pd.concat([simulate(p, s) for s in SCENARIOS for p in POLICIES], ignore_index=True)
 led.to_sql("fact_sim_ledger", eng, index=False, if_exists="replace", chunksize=50_000)
-say(f"[3] fact_sim_ledger: {len(led):,} 行 = {len(POLICIES)} 策略 × ({len(fgs)}+{len(rms)}) × {n_w}")
+say(f"[3] fact_sim_ledger: {len(led):,} 行 = {len(SCENARIOS)} 情景 × {len(POLICIES)} 策略 × ({len(fgs)}+{len(rms)}) × {n_w}")
 
 # ---------- 4. KPI（稳态口径：剔除前 WARMUP 周）----------
 def kpi_of(df):
@@ -206,11 +242,9 @@ def kpi_of(df):
     fg, rm = st[st.item_type == "FG"], st[st.item_type == "RM"]
     fg_all = df[df.item_type == "FG"]
     hold = sum(r.on_hand * cost[r.material_code] * HOLD_RATE / 52 for r in st.itertuples())
-    so_cost = sum(r.stockout * margin[r.material_code] for r in df[df.item_type == "FG"].itertuples())  # 缺货成本按全程计
+    so_cost = sum(r.stockout * margin[r.material_code] for r in fg_all.itertuples())  # 缺货成本按全程计
     bw = lambda g, c: (g[g.material_code == c].release_qty.var() / g[g.material_code == c].gross_req.var()
                        if g[g.material_code == c].gross_req.var() > 0 else np.nan)
-    bw_fg = float(np.nanmedian([bw(fg, c) for c in fgs]))
-    bw_rm = float(np.nanmedian([bw(rm, m) for m in rms]))
     return dict(
         fill_rate=1 - fg.stockout.sum() / fg.gross_req.sum(),
         csl=1 - (fg.stockout > 0).sum() / len(fg),
@@ -221,44 +255,44 @@ def kpi_of(df):
         holding_cost=hold, stockout_cost=so_cost, total_cost=hold + so_cost,
         n_fg_orders=int((fg_all.release_qty > 0).sum()),
         n_po=int((df[df.item_type == "RM"].release_qty > 0).sum()),
-        bullwhip_fg=bw_fg, bullwhip_rm=bw_rm)
+        bullwhip_fg=float(np.nanmedian([bw(fg, c) for c in fgs])),
+        bullwhip_rm=float(np.nanmedian([bw(rm, m) for m in rms])))
 
 base = pd.read_sql(text("SELECT * FROM fact_mrp_plan WHERE plan_type='PERFECT'"), eng)
 base["_rn"] = base.groupby("material_code").cumcount()
 base_st = base[base._rn >= base.lead_weeks]            # 稳态：剔除各物料前 lead_weeks 周
+base_hold = sum(r.on_hand_end * cost[r.material_code] * HOLD_RATE / 52 for r in base_st.itertuples())
 rows = []
-for p in POLICIES:
-    k = kpi_of(led[led.policy == p]); k.update(policy=p); rows.append(k)
-k = dict(policy="PERFECT", fill_rate=1.0, csl=1.0, stockout_qty=0.0,
-         fg_avg_onhand=base_st[base_st.item_type == "FG"].on_hand_end.mean(),
-         rm_avg_onhand=base_st[base_st.item_type == "RM"].on_hand_end.mean(),
-         rm_shortage_qty=0.0, kit_rate=1.0,
-         holding_cost=sum(r.on_hand_end * cost[r.material_code] * HOLD_RATE / 52
-                          for r in base_st.itertuples()),
-         stockout_cost=0.0, total_cost=sum(r.on_hand_end * cost[r.material_code] * HOLD_RATE / 52
-                          for r in base_st.itertuples()),
-         n_fg_orders=int((base[base.item_type == "FG"].planned_release > 0).sum()),
-         n_po=int((base[base.item_type == "RM"].planned_release > 0).sum()),
-         bullwhip_fg=np.nan, bullwhip_rm=np.nan); rows.append(k)
-kpi = pd.DataFrame(rows)[["policy", "fill_rate", "csl", "stockout_qty", "fg_avg_onhand",
+for s in SCENARIOS:
+    for p in POLICIES:
+        k = kpi_of(led[(led.scenario == s) & (led.policy == p)]); k.update(scenario=s, policy=p); rows.append(k)
+rows.append(dict(scenario="BASE", policy="PERFECT", fill_rate=1.0, csl=1.0, stockout_qty=0.0,   # 完美信息基准只对基准情景有意义
+    fg_avg_onhand=base_st[base_st.item_type == "FG"].on_hand_end.mean(),
+    rm_avg_onhand=base_st[base_st.item_type == "RM"].on_hand_end.mean(),
+    rm_shortage_qty=0.0, kit_rate=1.0, holding_cost=base_hold, stockout_cost=0.0, total_cost=base_hold,
+    n_fg_orders=int((base[base.item_type == "FG"].planned_release > 0).sum()),
+    n_po=int((base[base.item_type == "RM"].planned_release > 0).sum()),
+    bullwhip_fg=np.nan, bullwhip_rm=np.nan))
+kpi = pd.DataFrame(rows)[["scenario", "policy", "fill_rate", "csl", "stockout_qty", "fg_avg_onhand",
     "rm_avg_onhand", "rm_shortage_qty", "kit_rate", "holding_cost", "stockout_cost", "total_cost",
     "n_fg_orders", "n_po", "bullwhip_fg", "bullwhip_rm"]]
 kpi.to_sql("fact_sim_kpi", eng, index=False, if_exists="replace")
 say("[4] KPI（库存/持有成本为稳态口径剔除前 5 周；缺货成本按全程计）")
-say(f"    {'策略':<9}{'FillRate':>9}{'CSL':>7}{'缺货量':>10}{'持有成本':>12}{'缺货成本':>13}{'总成本':>13}{'齐套率':>7}{'牛鞭FG':>8}")
+say(f"    {'情景':<13}{'策略':<9}{'FillRate':>9}{'CSL':>7}{'缺货量':>10}{'持有成本':>12}{'缺货成本':>13}{'总成本':>13}{'齐套率':>7}")
 for r in kpi.itertuples():
-    say(f"    {r.policy:<9}{r.fill_rate:>9.4f}{r.csl:>7.3f}{r.stockout_qty:>10,.0f}{r.holding_cost:>12,.0f}"
-        f"{r.stockout_cost:>13,.0f}{r.total_cost:>13,.0f}{r.kit_rate:>7.4f}{r.bullwhip_fg:>8.3f}")
+    say(f"    {r.scenario:<13}{r.policy:<9}{r.fill_rate:>9.4f}{r.csl:>7.3f}{r.stockout_qty:>10,.0f}{r.holding_cost:>12,.0f}"
+        f"{r.stockout_cost:>13,.0f}{r.total_cost:>13,.0f}{r.kit_rate:>7.4f}")
+say("[5] 情景结论（P5 = P4 + 交期波动项）")
+for s in SCENARIOS:
+    k = kpi[kpi.scenario == s].set_index("policy")
+    say(f"    {s:<13} P4 vs P3：CSL {k.loc['P3','csl']:.3f} → {k.loc['P4','csl']:.3f}，总成本 {k.loc['P3','total_cost']/1e4:,.0f} 万 → {k.loc['P4','total_cost']/1e4:,.0f} 万"
+        f"（{(1 - k.loc['P4','total_cost']/k.loc['P3','total_cost'])*100:+.1f}%） | P5 vs P4：CSL {k.loc['P4','csl']:.3f} → {k.loc['P5','csl']:.3f}，"
+        f"总成本 {k.loc['P4','total_cost']/1e4:,.0f} 万 → {k.loc['P5','total_cost']/1e4:,.0f} 万（{(1 - k.loc['P5','total_cost']/k.loc['P4','total_cost'])*100:+.1f}%）")
+P = kpi[kpi.scenario == "BASE"].set_index("policy")
 mat_cost = float(pd.read_sql(text("""SELECT SUM(d.qty * m.price) v FROM fact_demand_weekly d
     JOIN dim_material m ON m.item_type='FG' AND CAST(SUBSTRING(m.material_code, 4) AS UNSIGNED) = d.item_id
     WHERE d.week_id >= :w"""), eng, params=dict(w=TEST_START)).iloc[0, 0])
-P = kpi.set_index("policy")
-say(f"[5] 2017 成品销售额（售价口径）{mat_cost:,.0f} 元")
-say(f"    不确定性代价（P3 持有成本 − PERFECT）: {P.loc['P3','holding_cost'] - P.loc['PERFECT','holding_cost']:,.0f} 元/年 "
-    f"= 销售额的 {(P.loc['P3','holding_cost'] - P.loc['PERFECT','holding_cost'])/mat_cost*100:.4f}%")
-say(f"    动态 SS 的效果: CSL {P.loc['P3','csl']:.3f} → {P.loc['P4','csl']:.3f} | "
-    f"缺货量 {P.loc['P3','stockout_qty']:,.0f} → {P.loc['P4','stockout_qty']:,.0f} | "
-    f"总成本 {P.loc['P3','total_cost']:,.0f} → {P.loc['P4','total_cost']:,.0f} "
-    f"（{(1 - P.loc['P4','total_cost']/P.loc['P3','total_cost'])*100:.1f}%）")
+say(f"    BASE 不确定性代价（P3 持有成本 − PERFECT）: {P.loc['P3','holding_cost'] - P.loc['PERFECT','holding_cost']:,.0f} 元/年 "
+    f"= 销售额（{mat_cost/1e8:,.1f} 亿）的 {(P.loc['P3','holding_cost'] - P.loc['PERFECT','holding_cost'])/mat_cost*100:.4f}%")
 (PROC / "sim_report.txt").write_text("\n".join(LOG), encoding="utf-8")
 print(f"\n报告: {PROC / 'sim_report.txt'}")

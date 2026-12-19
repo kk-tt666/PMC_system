@@ -5,11 +5,19 @@
   <form class="row g-2 align-items-end" method="get" action="/inventory" id="f">
     <div class="col-auto"><label class="form-label small mb-0">补货策略</label><br>
       <div class="btn-group btn-group-sm">
-        <a href="/inventory?policy=P3&material={{ code }}" class="btn {% if policy == 'P3' %}btn-dark{% else %}btn-outline-dark{% endif %}">P3 零安全库存</a>
-        <a href="/inventory?policy=P4&material={{ code }}" class="btn {% if policy == 'P4' %}btn-dark{% else %}btn-outline-dark{% endif %}">P4 动态安全库存</a>
+        {% for p, label in [("P3","P3 零安全库存"),("P4","P4 动态安全库存"),("P5","P5 动态SS+交期波动")] %}
+        <a href="/inventory?policy={{ p }}&scenario={{ scen }}&material={{ code }}" class="btn {% if policy == p %}btn-dark{% else %}btn-outline-dark{% endif %}">{{ label }}</a>
+        {% endfor %}
+      </div></div>
+    <div class="col-auto"><label class="form-label small mb-0">情景</label><br>
+      <div class="btn-group btn-group-sm">
+        {% for s, label in scenarios %}
+        <a href="/inventory?scenario={{ s }}&policy={{ policy }}&material={{ code }}" class="btn {% if scen == s %}btn-dark{% else %}btn-outline-dark{% endif %}">{{ label }}</a>
+        {% endfor %}
       </div></div>
     <div class="col-auto"><label class="form-label small mb-0">物料</label>
       <select name="policy" class="d-none"><option value="{{ policy }}">{{ policy }}</option></select>
+      <select name="scenario" class="d-none"><option value="{{ scen }}">{{ scen }}</option></select>
       <select name="material" class="form-select form-select-sm" onchange="document.getElementById('f').submit()">
         {% for m in mats.itertuples() %}
         <option value="{{ m.material_code }}" {% if m.material_code == code %}selected{% endif %}>
@@ -20,11 +28,11 @@
 </div></div>
 <div class="row g-3">
   <div class="col-lg-8"><div class="card h-100"><div class="card-body">
-    <h6 class="fw-bold mb-2">{{ policy }} · {{ code }}：周滚动仿真的库存、在途与短缺</h6>
+    <h6 class="fw-bold mb-2">{{ policy }} · {{ scen }} · {{ code }}：周滚动仿真的库存、在途与短缺</h6>
     <div id="c_inv" class="chart"></div>
   </div></div></div>
   <div class="col-lg-4"><div class="card h-100"><div class="card-body">
-    <h6 class="fw-bold mb-2">策略 KPI（万元 / 年）</h6>
+    <h6 class="fw-bold mb-2">策略 KPI（{{ scen }}，万元 / 年）</h6>
     <table class="table table-sm table-striped">
       <thead><tr><th>策略</th><th>Fill Rate</th><th>CSL</th><th>齐套率</th><th>持有</th><th>缺货</th><th>总成本</th></tr></thead>
       <tbody>{% for r in kpi %}<tr class="{% if r.policy == policy %}table-dark{% endif %}">

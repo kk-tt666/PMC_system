@@ -11,8 +11,8 @@
 | 数据 | 公开真实日销量 → ISO 周聚合入库；SQL 与 pandas 双口径对账 | 913,000 行 → 130,500 行，261 周 × 500 序列，对账 0 差异 |
 | 预测 | 8 种方法滚动原点对比（基线 / 池化季节趋势 / LightGBM），严格不使用未来信息 | LightGBM WAPE **2.71%**，naive 6.48%；bias 0.000 |
 | MRP | 单层 BOM 展开、提前期倒推下单、MOQ 取整；四项一致性校验 | 96 物料 × 52 周；非负库存 / 提前期偏移 / MOQ 整数倍 / 库存守恒全部通过 |
-| 仿真 | 52 周滚动闭环：预测 → 成品计划 → 物料净需求 → 齐套领料 → 发货；P3 零安全库存 vs P4 动态安全库存 | CSL 70.1% → **94.3%**，总成本 **−71%**（4,015 万 → 1,160 万元/年） |
-| 工程 | 唯一约束 + 幂等写入（删旧再追加）；pytest；Flask 工作台；Excel 报表；Docker Compose 部署 | 11 个测试；MySQL 8 + 数据管道 + Web 一键启动 |
+| 仿真 | 52 周滚动闭环：预测 → 成品计划 → 物料净需求 → 齐套领料 → 发货；P3 零安全库存 / P4 动态安全库存 / P5 动态安全库存 + 交期波动项；三种情景配对实验（基准 / 提前期波动 / 需求突增 20%） | 基准：CSL 70.1% → **94.3%**，总成本 **−71%**（4,015 万 → 1,160 万元/年）；交期波动下 P4 失效（CSL 32.6%），P5 把 CSL 拉回 **60.1%**、总成本再 **−40%** |
+| 工程 | 唯一约束 + 幂等写入（删旧再追加）；pytest；Flask 工作台（情景切换）；Excel 报表；Docker Compose 部署 | 13 个测试；MySQL 8 + 数据管道 + Web 一键启动 |
 
 说明：需求为 Kaggle 公开真实销量；企业主数据、BOM、成本与提前期为可复现的仿真设定（seed=42）。
 
@@ -56,8 +56,8 @@ python src/forecasting/03_baseline_forecast.py   # 4 个基线方法
 python src/forecasting/04_forecast_refine.py     # +3 方法，建立唯一键
 python src/forecasting/04b_lightgbm_forecast.py  # +LightGBM 滚动预测
 python src/mrp/05_mrp_engine.py               # MRP 完美信息基准
-python src/simulation/06_rolling_sim.py       # 周滚动仿真 P3 / P4
-pytest -q                                     # 11 个测试
+python src/simulation/06_rolling_sim.py       # 周滚动仿真：3 情景 × 3 策略（P3 / P4 / P5）
+pytest -q                                     # 13 个测试
 ```
 
 ## 系统启动
@@ -73,11 +73,11 @@ docker compose up -d --build
 docker compose logs -f pipeline     # 管道跑完 7 个脚本 + 测试后自动退出，网页随即启动
 ```
 
-页面：看板（策略 KPI、预测排名）· 需求预测（选区域/成品，对比各方法）· MRP 净需求（96 物料 52 周计划表）· 库存仿真（P3/P4 库存与短缺）· 导出 Excel 报表（5 个 Sheet）。
+页面：看板（情景切换、策略 KPI、三情景 CSL 对比、预测排名）· 需求预测（选区域/成品，对比各方法）· MRP 净需求（96 物料 52 周计划表）· 库存仿真（选情景与 P3/P4/P5，看库存与短缺）· 导出 Excel 报表（5 个 Sheet）。
 
 ## 核心 SQL（`sql/`，DataGrip 中选 `pmc` 库执行）
 
-`001` 预测表去重 + 唯一键（迁移脚本，已执行）· `010` 日→ISO 周聚合 · `011` 可用天数与缺货风险 · `012` 补货建议（MRP 自连接）· `013` 策略 KPI 汇总 · `014` P3/P4 配对对比（窗口函数）
+`001` 预测表去重 + 唯一键（迁移脚本，已执行）· `010` 日→ISO 周聚合 · `011` 可用天数与缺货风险 · `012` 补货建议（MRP 自连接）· `013` 分情景策略 KPI 汇总 · `014` P3/P4/P5 配对对比（窗口函数）
 
 ## 数据下载
 
