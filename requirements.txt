@@ -1,0 +1,11 @@
+numpy
+pandas
+sqlalchemy
+pymysql
+cryptography
+lightgbm
+scikit-learn
+flask
+openpyxl
+pyyaml
+pytest

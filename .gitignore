@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# 本地配置与密钥
+.env
+config/local.yaml
+
+# 原始数据体积大，不入库（下载方式见 README）
+data/raw/*.zip
+data/raw/**/*.csv
+data/raw/**/*.xlsx
+
+# 运行产物
+data/processed/*.parquet
+data/processed/*.xlsx
+data/*.db
+*.log
+
+# IDE / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

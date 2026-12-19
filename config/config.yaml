@@ -1,0 +1,19 @@
+# 全局配置：随机种子、路径、数据库。所有实验共用同一 seed 保证可复现
+seed: 42
+
+# 数据切分（写死）：2013–2016 生成历史 ERP 数据，2017 做策略实验
+train_start: "2013-01-01"
+train_end: "2016-12-31"
+test_start: "2017-01-01"
+test_end: "2017-12-31"
+
+paths:
+  store_item_csv: "data/raw/demand-forecasting-kernels-only/train.csv"
+  uci_xlsx: "data/raw/online_retail_ii/online_retail_II.xlsx"
+  processed_dir: "data/processed"
+
+# 数据库：优先读环境变量 PMC_DB_URL（MySQL），否则用项目根目录下 SQLite
+# MySQL 示例：mysql+pymysql://user:password@localhost:3306/pmc?charset=utf8mb4
+database:
+  url_env: "PMC_DB_URL"
+  fallback_url: "sqlite:///data/pmc.db"
