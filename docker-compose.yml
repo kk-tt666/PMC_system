@@ -1,0 +1,55 @@
+# 一条命令启动：MySQL 8 + 数据管道（建库→预测→MRP→仿真→测试）+ Flask 工作台
+#   docker compose up -d --build        首次构建并启动
+#   docker compose logs -f pipeline     查看管道进度
+#   浏览器打开 http://127.0.0.1:5000
+#   docker compose down                 停止（加 -v 同时删除数据库卷）
+services:
+  db:
+    image: mysql:8.0
+    environment:
+      MYSQL_ROOT_PASSWORD: pmc
+      MYSQL_DATABASE: pmc
+    command: >
+      --character-set-server=utf8mb4
+      --collation-server=utf8mb4_0900_ai_ci
+    ports:
+      - "3307:3306"            # 宿主机用 3307，避免与本机 MySQL 的 3306 冲突
+    healthcheck:
+      # 必须走 TCP（-h127.0.0.1）：镜像初始化时的临时实例只监听 socket，用 ping 会过早判为健康
+      test: ["CMD", "mysql", "-h127.0.0.1", "-P3306", "-uroot", "-ppmc", "-e", "SELECT 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+    volumes:
+      - pmc_db:/var/lib/mysql
+
+  pipeline:
+    build: .
+    volumes:
+      - .:/app
+    command: >
+      sh -c "python src/etl/01_build_db.py &&
+             python src/etl/02_build_master_data.py &&
+             python src/forecasting/03_baseline_forecast.py &&
+             python src/forecasting/04_forecast_refine.py &&
+             python src/forecasting/04b_lightgbm_forecast.py &&
+             python src/mrp/05_mrp_engine.py &&
+             python src/simulation/06_rolling_sim.py &&
+             python -m pytest -q"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  web:
+    build: .
+    volumes:
+      - .:/app
+    ports:
+      - "5000:5000"
+    depends_on:
+      pipeline:
+        condition: service_completed_successfully
+
+volumes:
+  pmc_db:

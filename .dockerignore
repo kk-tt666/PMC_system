@@ -1,0 +1,7 @@
+# 构建镜像时不需要的文件（体积大或与本机绑定）
+.venv/
+.pytest_cache/
+**/__pycache__/
+*.db
+data/processed/*.xlsx
+.git/
