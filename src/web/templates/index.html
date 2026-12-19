@@ -1,0 +1,42 @@
+{% extends "base.html" %}
+{% block title %}看板{% endblock %}
+{% block content %}
+<div class="row g-3 mb-4">
+  {% for label, value, note in cards %}
+  <div class="col-md-3"><div class="card h-100"><div class="card-body">
+    <div class="kpi-label">{{ label }}</div><div class="kpi-value">{{ value }}</div>
+    <div class="text-muted small">{{ note }}</div>
+  </div></div></div>
+  {% endfor %}
+</div>
+<div class="row g-3">
+  <div class="col-lg-6"><div class="card"><div class="card-body">
+    <h6 class="fw-bold mb-2">补货策略成本对比（元 / 年）</h6>
+    <div id="c_cost" class="chart"></div>
+  </div></div></div>
+  <div class="col-lg-6"><div class="card"><div class="card-body">
+    <h6 class="fw-bold mb-2">预测方法 WAPE（2017 滚动原点，500 序列，越低越好）</h6>
+    <div id="c_rank" class="chart"></div>
+  </div></div></div>
+  <div class="col-12"><div class="card"><div class="card-body">
+    <h6 class="fw-bold mb-2">策略 KPI（库存与持有成本为稳态口径；PERFECT 为完美信息 + 零安全库存的理论基准）</h6>
+    <table class="table table-sm table-striped align-middle">
+      <thead><tr><th>策略</th><th>Fill Rate</th><th>CSL</th><th>缺货量</th><th>持有成本</th><th>缺货成本</th><th>总成本</th><th>齐套率</th></tr></thead>
+      <tbody>
+      {% for r in service %}
+        <tr><td>{{ r.policy }}</td><td>{{ "%.4f"|format(r.fill_rate) }}</td><td>{{ "%.3f"|format(r.csl) }}</td>
+            <td>{{ "{:,}".format(r.stockout_qty) }}</td><td>{{ "{:,}".format(r.holding_cost) }}</td>
+            <td>{{ "{:,}".format(r.stockout_cost) }}</td><td>{{ "{:,}".format(r.total_cost) }}</td>
+            <td>{{ "%.2f%%"|format(r.kit_rate*100) }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div></div></div>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+  draw("c_cost", {{ opt_cost | tojson }});
+  draw("c_rank", {{ opt_rank | tojson }});
+</script>
+{% endblock %}

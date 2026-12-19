@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block title %}MRP 净需求{% endblock %}
+{% block content %}
+<div class="card mb-3"><div class="card-body">
+  <form class="row g-2 align-items-end" method="get" action="/mrp">
+    <div class="col-auto"><label class="form-label small mb-0">物料（成品在前，原材料在后）</label>
+      <select name="material" class="form-select form-select-sm" onchange="this.form.submit()">
+        {% for m in mats.itertuples() %}
+        <option value="{{ m.material_code }}" {% if m.material_code == code %}selected{% endif %}>
+          {{ m.material_code }} · {{ m.material_name }}（{{ "成品" if m.item_type == "FG" else "原材料" }}）</option>
+        {% endfor %}
+      </select></div>
+  </form>
+</div></div>
+<div class="row g-3">
+  <div class="col-lg-5"><div class="card h-100"><div class="card-body">
+    <h6 class="fw-bold">{{ code }} · {{ info.material_name }}</h6>
+    <table class="table table-sm">
+      <tr><th class="text-muted">类型</th><td>{{ "成品" if info.item_type == "FG" else "原材料" }}</td></tr>
+      <tr><th class="text-muted">提前期</th><td>{{ info.lead_time_days }} 天（{{ (info.lead_time_days / 7) | round(0, "ceil") | int }} 周）</td></tr>
+      <tr><th class="text-muted">最小订货量 MOQ</th><td>{{ info.moq }}</td></tr>
+      <tr><th class="text-muted">计划下单次数</th><td>{{ n_orders }} 次 / 52 周</td></tr>
+      <tr><th class="text-muted">期初库存</th><td>{{ "{:,}".format(rows[0].init) }}</td></tr>
+    </table>
+    <div class="text-muted small">完美信息基准：需求完全已知、安全库存为零，库存理论上可压到 0；第 6 步滚动仿真与之对比得到"不确定性的代价"。</div>
+  </div></div></div>
+  <div class="col-lg-7"><div class="card h-100"><div class="card-body">
+    <h6 class="fw-bold mb-2">52 周毛需求 / 计划到货 / 期末库存</h6>
+    <div id="c_mrp" class="chart"></div>
+  </div></div></div>
+</div>
+<div class="card mt-3"><div class="card-body">
+  <h6 class="fw-bold mb-2">净需求计划表（POR 计划到货，PORL 计划下单）</h6>
+  <div style="max-height:420px;overflow:auto">
+  <table class="table table-sm table-striped table-hover">
+    <thead class="sticky-top"><tr><th>周</th><th>毛需求</th><th>净需求</th><th>计划到货 POR</th><th>计划下单 PORL</th><th>下单周</th><th>期末库存 POH</th></tr></thead>
+    <tbody>{% for r in rows %}
+      <tr><td>{{ r.week }}</td><td>{{ "{:,}".format(r.gross) }}</td><td>{{ "{:,}".format(r.net) }}</td>
+          <td>{{ "{:,}".format(r.rec) }}</td><td>{{ "{:,}".format(r.rel) }}</td><td>{{ r.rel_week }}</td>
+          <td>{{ "{:,}".format(r.poh) }}</td></tr>
+    {% endfor %}</tbody>
+  </table></div>
+</div></div>
+{% endblock %}
+{% block scripts %}<script>draw("c_mrp", {{ opt | tojson }});</script>{% endblock %}

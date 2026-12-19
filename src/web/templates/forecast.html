@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% block title %}需求预测{% endblock %}
+{% block content %}
+<div class="card mb-3"><div class="card-body">
+  <form class="row g-2 align-items-end" method="get" action="/forecast">
+    <div class="col-auto"><label class="form-label small mb-0">客户区域</label>
+      <select name="store" class="form-select form-select-sm" onchange="this.form.submit()">
+        {% for s in stores.itertuples() %}<option value="{{ s.store_id }}" {% if s.store_id == store %}selected{% endif %}>{{ s.store_id }} · {{ s.store_name }}</option>{% endfor %}
+      </select></div>
+    <div class="col-auto"><label class="form-label small mb-0">成品编号（item_id）</label>
+      <select name="item" class="form-select form-select-sm" onchange="this.form.submit()">
+        {% for i in items.item_id %}<option value="{{ i }}" {% if i == item %}selected{% endif %}>FG-{{ "%03d"|format(i) }}</option>{% endfor %}
+      </select></div>
+    <div class="col-auto">
+      {% for m in all_methods %}
+      <div class="form-check form-check-inline"><input class="form-check-input" type="checkbox" name="methods" value="{{ m }}"
+        {% if m in methods %}checked{% endif %} onchange="this.form.submit()"><label class="form-check-label small">{{ m }}</label></div>
+      {% endfor %}
+    </div>
+  </form>
+</div></div>
+<div class="card mb-3"><div class="card-body">
+  <h6 class="fw-bold mb-2">{{ store }} 号区域 · FG-{{ "%03d"|format(item) }}：周需求历史与 2017 滚动预测</h6>
+  <div id="c_fc" class="chart" style="height:440px"></div>
+  <div class="text-muted small">滚动原点：每周只用之前的数据重新预测；滚轮可缩放时间轴。</div>
+</div></div>
+<div class="card"><div class="card-body">
+  <h6 class="fw-bold mb-2">该序列的预测误差</h6>
+  <table class="table table-sm table-striped" style="width:auto">
+    <thead><tr><th>方法</th><th>WAPE</th></tr></thead>
+    <tbody>{% for r in err %}<tr><td>{{ r.method }}</td><td>{{ r.wape }}</td></tr>{% endfor %}</tbody>
+  </table>
+</div></div>
+{% endblock %}
+{% block scripts %}<script>draw("c_fc", {{ opt | tojson }});</script>{% endblock %}
